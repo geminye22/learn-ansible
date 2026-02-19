@@ -1,0 +1,160 @@
+---
+- name: Renew Kubernetes control-plane certs safely in HA (serial)
+  hosts: kube_control_plane
+  gather_facts: yes
+  serial: 1
+  become: true
+
+  vars:
+    kubeadm_path: "/usr/local/bin/kubeadm"
+    kubectl_path: "/usr/local/bin/kubectl"
+    kubelet_service: "kubelet"
+    backup_dir: "/root"
+    manifests_dir: "/etc/kubernetes/manifests"
+
+    # Health check settings
+    readyz_retries: 30
+    readyz_delay: 5
+    node_retries: 20
+    node_delay: 5
+    final_check_retries: 10
+    final_check_delay: 5
+
+  tasks:
+    # ── Pre-flight checks ───────────────────────────────────────────────
+    - name: Ensure kubeadm exists
+      stat:
+        path: "{{ kubeadm_path }}"
+      register: kubeadm_stat
+
+    - name: Stop if kubeadm is missing
+      fail:
+        msg: "kubeadm not found at {{ kubeadm_path }} on {{ inventory_hostname }}"
+      when: not kubeadm_stat.stat.exists
+
+    - name: Ensure kubectl exists
+      stat:
+        path: "{{ kubectl_path }}"
+      register: kubectl_stat
+
+    - name: Stop if kubectl is missing
+      fail:
+        msg: "kubectl not found at {{ kubectl_path }} on {{ inventory_hostname }}"
+      when: not kubectl_stat.stat.exists
+
+    # ── Cert status before renewal ──────────────────────────────────────
+    - name: Check certificate expiration (before renewal)
+      command: "{{ kubeadm_path }} certs check-expiration"
+      register: certs_before
+      changed_when: false
+
+    - name: Display certificate expiration (before)
+      debug:
+        var: certs_before.stdout_lines
+
+    # ── Backup ──────────────────────────────────────────────────────────
+    - name: Set backup filename
+      set_fact:
+        backup_file: "{{ backup_dir }}/k8s-backup-{{ inventory_hostname }}-{{ ansible_date_time.date }}-{{ ansible_date_time.hour }}{{ ansible_date_time.minute }}.tar.gz"
+
+    - name: Create backup of /etc/kubernetes
+      command: >
+        tar czf {{ backup_file }} /etc/kubernetes
+      changed_when: true
+
+    - name: Verify backup integrity
+      command: "tar tzf {{ backup_file }}"
+      register: backup_verify
+      changed_when: false
+      failed_when: backup_verify.rc != 0
+
+    # ── Renew certificates ──────────────────────────────────────────────
+    - name: Renew ALL control-plane certificates
+      command: "{{ kubeadm_path }} certs renew all"
+      register: renew_result
+      changed_when: true
+
+    # ── Update kubeconfig BEFORE any kubectl calls ──────────────────────
+    - name: Ensure /root/.kube directory exists
+      file:
+        path: /root/.kube
+        state: directory
+        owner: root
+        group: root
+        mode: "0700"
+
+    - name: Update root kubeconfig from admin.conf
+      copy:
+        src: /etc/kubernetes/admin.conf
+        dest: /root/.kube/config
+        remote_src: yes
+        owner: root
+        group: root
+        mode: "0600"
+
+    # ── Restart kubelet and force static pod recreation ─────────────────
+    - name: Restart kubelet service
+      service:
+        name: "{{ kubelet_service }}"
+        state: restarted
+
+    - name: Force static pod recreation by touching manifest files
+      shell: |
+        for f in {{ manifests_dir }}/*.yaml; do
+          [ -f "$f" ] && touch "$f"
+        done
+      changed_when: true
+
+    # ── Health checks ───────────────────────────────────────────────────
+    - name: Wait until API server is healthy
+      shell: "{{ kubectl_path }} get --raw='/readyz' 2>/dev/null"
+      register: readyz_check
+      retries: "{{ readyz_retries }}"
+      delay: "{{ readyz_delay }}"
+      until: readyz_check.rc == 0
+      changed_when: false
+
+    - name: Confirm detailed readiness
+      shell: "{{ kubectl_path }} get --raw='/readyz?verbose'"
+      register: readyz_verbose
+      changed_when: false
+      failed_when: readyz_verbose.rc != 0
+
+    - name: Show readiness output
+      debug:
+        var: readyz_verbose.stdout_lines
+
+    - name: Wait until this node is Ready
+      shell: >
+        {{ kubectl_path }} get node {{ ansible_hostname }}
+        -o jsonpath='{.status.conditions[?(@.type=="Ready")].status}'
+      register: node_ready
+      retries: "{{ node_retries }}"
+      delay: "{{ node_delay }}"
+      until: node_ready.stdout == "True"
+      changed_when: false
+
+    # ── Post-renewal verification ───────────────────────────────────────
+    - name: Confirm certificate expiration (after renewal)
+      command: "{{ kubeadm_path }} certs check-expiration"
+      register: certs_after
+      changed_when: false
+
+    - name: Display certificate expiration (after)
+      debug:
+        var: certs_after.stdout_lines
+
+    - name: Final cluster sanity check (retry until control-plane pods are Running)
+      shell: |
+        {{ kubectl_path }} get pods -n kube-system --no-headers | \
+        grep -E 'kube-apiserver|kube-controller-manager|kube-scheduler|etcd' | \
+        awk '{print $1,$3}' | grep -Ev ' Running$' || true
+      register: final_check
+      retries: "{{ final_check_retries }}"
+      delay: "{{ final_check_delay }}"
+      until: final_check.stdout == ""
+      changed_when: false
+
+    - name: Show final sanity output
+      debug:
+        var: final_check.stdout_lines
